@@ -1,8 +1,13 @@
 from decimal import Decimal
-from django.shortcuts import render, redirect
+from django.shortcuts import render, redirect, get_object_or_404
+from django.core.paginator import Paginator
 from django.contrib.auth.hashers import make_password, check_password
+from django.db.models import Sum, Value
+from django.db.models.functions import Coalesce
 from .models import Product, Customer, Sale, Alert
 import requests
+
+N8N_WEBHOOK_URL = 'http://localhost:5678/webhook/buy-product'
 
 
 def get_logged_in_customer(request):
@@ -45,7 +50,11 @@ def home(request):
     if not customer:
         return redirect('login')
 
-    products = Product.objects.all()
+    categories = Product.objects.order_by('category').values_list('category', flat=True).distinct()
+    products = Product.objects.all().order_by('name')
+    top_sellers = Product.objects.annotate(
+        sold_qty=Coalesce(Sum('sale__quantity'), Value(0))
+    ).order_by('-sold_qty', 'name')[:6]
     counts = {
         'products': products.count(),
         'customers': Customer.objects.count(),
@@ -54,6 +63,8 @@ def home(request):
     }
     return render(request, 'home.html', {
         'products': products,
+        'top_sellers': top_sellers,
+        'categories': categories,
         'counts': counts,
         'customer': customer,
     })
@@ -83,6 +94,35 @@ def alerts(request):
     return render(request, 'alerts.html', {
         'alerts': alerts_list,
         'customer': customer,
+    })
+
+
+def categories(request):
+    customer = get_logged_in_customer(request)
+    if not customer:
+        return redirect('login')
+    categories_list = Product.objects.order_by('category').values_list('category', flat=True).distinct()
+    return render(request, 'categories.html', {
+        'categories': categories_list,
+        'customer': customer,
+    })
+
+
+def category_products(request, category_name):
+    customer = get_logged_in_customer(request)
+    if not customer:
+        return redirect('login')
+    categories_list = Product.objects.order_by('category').values_list('category', flat=True).distinct()
+    products = Product.objects.filter(category=category_name).order_by('name')
+    paginator = Paginator(products, 8)
+    page = request.GET.get('page', 1)
+    page_obj = paginator.get_page(page)
+    return render(request, 'category_products.html', {
+        'customer': customer,
+        'categories': categories_list,
+        'category_name': category_name,
+        'products': page_obj,
+        'page_obj': page_obj,
     })
 
 
@@ -154,33 +194,120 @@ def update_cart(request):
     return redirect('cart')
 
 
-def checkout(request):
+def purchase_cart(request):
     customer = get_logged_in_customer(request)
     if not customer:
         return redirect('login')
-    if request.method != 'POST':
-        return redirect('cart')
 
     items, total = get_cart_items(request)
     if not items:
         request.session['cart_message'] = 'Your cart is empty.'
         return redirect('cart')
 
-    for item in items:
-        product = item['product']
-        quantity = item['quantity']
-        Sale.objects.create(product=product, customer=customer, quantity=quantity)
-        product.stock = max(0, product.stock - quantity)
-        product.save()
-        requests.post('http://localhost:5678/webhook-test/buy-product', json={
-            'id': product.id,
-            'quantity': quantity,
-            'customer_id': customer.id,
-        })
+    saved_address = customer.address.strip() if customer.address else ''
+    errors = []
 
-    save_cart(request, {})
-    request.session['cart_message'] = 'Purchase completed successfully.'
-    return redirect('cart')
+    if request.method == 'POST':
+        new_address = request.POST.get('new_address', '').strip()
+        address_choice = request.POST.get('address_choice', 'saved')
+        if new_address:
+            customer.address = new_address
+            customer.save()
+            shipping_address = new_address
+        elif saved_address and address_choice == 'saved':
+            shipping_address = saved_address
+        else:
+            errors.append('Please provide a shipping address.')
+            shipping_address = ''
+
+        if not errors:
+            for item in items:
+                product = item['product']
+                quantity = item['quantity']
+                if quantity < 1:
+                    errors.append(f'Invalid quantity for {product.name}.')
+                elif product.stock < quantity:
+                    errors.append(f'Not enough stock for {product.name}.')
+
+        if not errors:
+            for item in items:
+                product = item['product']
+                quantity = item['quantity']
+                requests.post(N8N_WEBHOOK_URL, json={
+                    'id': product.id,
+                    'quantity': quantity,
+                    'customer_id': customer.id,
+                    'shipping_address': shipping_address,
+                })
+            save_cart(request, {})
+            request.session['cart_message'] = 'Purchase request sent to backend successfully.'
+            return redirect('cart')
+
+    return render(request, 'purchase.html', {
+        'customer': customer,
+        'items': items,
+        'total': total,
+        'saved_address': saved_address,
+        'errors': errors,
+        'cart_mode': True,
+    })
+
+
+def purchase_product(request, product_id):
+    customer = get_logged_in_customer(request)
+    if not customer:
+        return redirect('login')
+
+    product = get_object_or_404(Product, id=product_id)
+    saved_address = customer.address.strip() if customer.address else ''
+    errors = []
+    quantity = 1
+
+    if request.method == 'POST':
+        try:
+            quantity = int(request.POST.get('quantity', '1'))
+        except ValueError:
+            quantity = 1
+        if product.stock < 1:
+            errors.append('This product is out of stock.')
+            quantity = 0
+        else:
+            quantity = max(1, min(quantity, product.stock))
+
+        new_address = request.POST.get('new_address', '').strip()
+        address_choice = request.POST.get('address_choice', 'saved')
+        if new_address:
+            customer.address = new_address
+            customer.save()
+            shipping_address = new_address
+        elif saved_address and address_choice == 'saved':
+            shipping_address = saved_address
+        else:
+            errors.append('Please provide a shipping address.')
+            shipping_address = ''
+
+        if not errors:
+            requests.post(N8N_WEBHOOK_URL, json={
+                'id': product.id,
+                'quantity': quantity,
+                'customer_id': customer.id,
+                'shipping_address': shipping_address,
+            })
+            request.session['cart_message'] = 'Purchase request sent to backend successfully.'
+            return redirect('home')
+
+    return render(request, 'purchase.html', {
+        'customer': customer,
+        'product': product,
+        'saved_address': saved_address,
+        'errors': errors,
+        'quantity': quantity,
+        'cart_mode': False,
+    })
+
+
+def checkout(request):
+    return redirect('purchase_cart')
 
 
 def signup(request):
@@ -195,11 +322,10 @@ def signup(request):
         email = request.POST.get('email', '').strip().lower()
         phone = request.POST.get('phone', '').strip()
         birthdate = request.POST.get('birthdate', '').strip()
-        address = request.POST.get('address', '').strip()
         password = request.POST.get('password', '')
         password_confirm = request.POST.get('password_confirm', '')
 
-        if not name or not email or not password or not password_confirm or not birthdate or not address:
+        if not name or not email or not password or not password_confirm or not birthdate:
             errors.append('All fields are required.')
         if password != password_confirm:
             errors.append('Passwords do not match.')
@@ -213,7 +339,7 @@ def signup(request):
                     email=email,
                     phone=phone,
                     birthdate=birthdate,
-                    address=address,
+                    address='',
                     password=make_password(password),
                 )
             except ValueError:
@@ -261,27 +387,4 @@ def logout(request):
 
 
 def buy_product(request, product_id):
-    customer = get_logged_in_customer(request)
-    if not customer:
-        return redirect('login')
-
-    try:
-        quantity = int(request.POST.get('quantity', request.GET.get('quantity', '1')))
-    except ValueError:
-        quantity = 1
-    quantity = max(1, quantity)
-
-    product = Product.objects.get(id=product_id)
-    quantity = min(quantity, product.stock)
-
-    Sale.objects.create(product=product, customer=customer, quantity=quantity)
-    product.stock = max(0, product.stock - quantity)
-    product.save()
-
-    requests.post('http://localhost:5678/webhook-test/buy-product', json={
-        'id': product.id,
-        'quantity': quantity,
-        'customer_id': customer.id,
-    })
-
-    return redirect('home')
+    return redirect('purchase_product', product_id=product_id)

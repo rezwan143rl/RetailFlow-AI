@@ -88,6 +88,8 @@
     <h1>Technologia Cart</h1>
     <nav>
         <a href="{% url 'home' %}">Products</a>
+        <a href="{% url 'categories' %}">Categories</a>
+        <a href="{% url 'cart' %}">Cart</a>
         <a href="{% url 'customers' %}">Customers</a>
         <a href="{% url 'sales' %}">Sales</a>
         <a href="{% url 'alerts' %}">Alerts</a>
@@ -137,10 +139,7 @@
 
     <div style="margin-top: 30px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; align-items: center;">
         <strong style="font-size: 18px;">Total: {{ total }}</strong>
-        <form method="post" action="{% url 'checkout' %}">
-            {% csrf_token %}
-            <button type="submit" class="button-link">Checkout</button>
-        </form>
+        <a class="button-link" href="{% url 'purchase_cart' %}">Checkout</a>
     </div>
     {% else %}
     <div class="message">Your cart is empty. Add products from the home page to continue.</div>
